@@ -327,6 +327,43 @@ const BLOCK_RULES = {
   blockedKeywords: []
 };
 
+const patternFiltersEnabled = true;
+
+// ============================================================
+// PATTERN DETECTION - Smart clickbait and quality filters
+// ============================================================
+
+function isAllCaps(title) {
+  const letters = title.replace(/[^a-zA-Z]/g, '');
+  if (letters.length < 5) return false;
+  const upperCount = (title.match(/[A-Z]/g) || []).length;
+  return upperCount / letters.length > 0.6;
+}
+
+function hasExcessivePunctuation(title) {
+  return /[!?]{3,}/.test(title) || /\.{4,}/.test(title);
+}
+
+function hasClickbaitPhrases(title) {
+  const phrases = [
+    "you won't believe", "gone wrong", "gone sexual",
+    "not clickbait", "shocking", "insane", "destroyed",
+    "exposed", "caught on camera", "emotional",
+    "must watch", "life hack", "i'm done", "it's over"
+  ];
+  const lower = title.toLowerCase();
+  return phrases.find(p => lower.includes(p)) || null;
+}
+
+function detectPatterns(title) {
+  const patterns = [];
+  if (isAllCaps(title)) patterns.push("ALL_CAPS");
+  if (hasExcessivePunctuation(title)) patterns.push("EXCESSIVE_PUNCTUATION");
+  const clickbaitPhrase = hasClickbaitPhrases(title);
+  if (clickbaitPhrase) patterns.push("CLICKBAIT: " + clickbaitPhrase);
+  return patterns;
+}
+
 function filterCards(cards) {
   return cards.map((card) => {
     const titleLower = card.data.title.toLowerCase();
@@ -340,7 +377,10 @@ function filterCards(cards) {
       titleLower.includes(kw.toLowerCase())
     );
 
-    card.visible = !channelBlocked && !keywordBlocked;
+    card.patterns = detectPatterns(card.data.title);
+    const patternBlocked = patternFiltersEnabled && card.patterns.length > 0;
+
+    card.visible = !channelBlocked && !keywordBlocked && !patternBlocked;
     return card;
   });
 }
@@ -364,19 +404,49 @@ function rerankCards(cards) {
       const titleLower = card.data.title.toLowerCase();
       const channelLower = card.data.channelName.toLowerCase();
 
+      const keywordBoosts = [];
+      const penalties = [];
+      let channelBoost = false;
+
       BOOST_RULES.boostedKeywords.forEach((kw) => {
         if (titleLower.includes(kw.toLowerCase())) {
           score += 10;
+          keywordBoosts.push(kw);
         }
       });
 
       BOOST_RULES.boostedChannels.forEach((ch) => {
         if (channelLower.includes(ch.toLowerCase())) {
           score += 20;
+          channelBoost = true;
         }
       });
 
+      // Apply pattern penalties
+      const patterns = card.patterns || detectPatterns(card.data.title);
+      patterns.forEach((pattern) => {
+        if (pattern === "ALL_CAPS") {
+          score -= 15;
+          penalties.push("ALL_CAPS (-15)");
+        } else if (pattern === "EXCESSIVE_PUNCTUATION") {
+          score -= 10;
+          penalties.push("EXCESSIVE_PUNCTUATION (-10)");
+        } else if (pattern.startsWith("CLICKBAIT:")) {
+          score -= 10;
+          penalties.push(pattern + " (-10)");
+        }
+      });
+
+      // Score floor: never go below -50
+      if (score < -50) score = -50;
+
       card.score = score;
+      card.scoreBreakdown = {
+        keywordBoosts: keywordBoosts,
+        channelBoost: channelBoost,
+        penalties: penalties,
+        total: card.score
+      };
       return card;
     })
     .sort((a, b) => {
@@ -785,6 +855,62 @@ window.addEventListener("message", function(event) {
       break;
     }
 
+    case "scores": {
+      const cards = scrapeVideoData();
+      const filtered = filterCards(cards);
+      const scored = rerankCards(filtered);
+      console.log("[Rerank] Score breakdown for all videos:");
+      scored.forEach((card, i) => {
+        const status = card.visible ? "VISIBLE" : "HIDDEN";
+        const pats = card.patterns && card.patterns.length > 0 ? " [" + card.patterns.join(", ") + "]" : "";
+        console.log("  " + (i+1) + ". [" + status + "] (score: " + card.score + ") " + card.data.title + pats);
+      });
+      break;
+    }
+
+    case "whyHidden": {
+      const cards = scrapeVideoData();
+      const filtered = filterCards(cards);
+      const idx = parseInt(arg) - 1;
+      if (idx < 0 || idx >= filtered.length) {
+        console.log("[Rerank] Invalid index. Use rt.list() first to see indices.");
+        break;
+      }
+      const card = filtered[idx];
+      console.log("[Rerank] Why is card " + (idx+1) + " " + (card.visible ? "VISIBLE" : "HIDDEN") + "?");
+      console.log("  Title: " + card.data.title);
+      console.log("  Channel: " + card.data.channelName);
+      console.log("  Patterns detected: " + (card.patterns && card.patterns.length > 0 ? card.patterns.join(", ") : "none"));
+      console.log("  Score: " + card.score);
+      if (card.scoreBreakdown) {
+        console.log("  Keyword boosts: " + (card.scoreBreakdown.keywordBoosts.length > 0 ? card.scoreBreakdown.keywordBoosts.join(", ") : "none"));
+        console.log("  Channel boost: " + card.scoreBreakdown.channelBoost);
+        console.log("  Penalties: " + (card.scoreBreakdown.penalties.length > 0 ? card.scoreBreakdown.penalties.join(", ") : "none"));
+      }
+      break;
+    }
+
+    case "whyBoosted": {
+      const cards = scrapeVideoData();
+      const filtered = filterCards(cards);
+      const scored = rerankCards(filtered);
+      const idx = parseInt(arg) - 1;
+      if (idx < 0 || idx >= scored.length) {
+        console.log("[Rerank] Invalid index. Use rt.list() first.");
+        break;
+      }
+      const card = scored[idx];
+      console.log("[Rerank] Score breakdown for card " + (idx+1) + ":");
+      console.log("  Title: " + card.data.title);
+      console.log("  Score: " + card.score);
+      if (card.scoreBreakdown) {
+        console.log("  Keyword boosts: " + (card.scoreBreakdown.keywordBoosts.length > 0 ? card.scoreBreakdown.keywordBoosts.join(", ") : "none"));
+        console.log("  Channel boost: " + card.scoreBreakdown.channelBoost);
+        console.log("  Penalties: " + (card.scoreBreakdown.penalties.length > 0 ? card.scoreBreakdown.penalties.join(", ") : "none"));
+      }
+      break;
+    }
+
     case "help": {
       console.log(`
 [Rerank] Test Commands:
@@ -800,6 +926,9 @@ window.addEventListener("message", function(event) {
   rt.stopLoading()       - Stop YouTube from loading more videos
   rt.resumeLoading()     - Resume YouTube loading (clears state)
   rt.enable()            - Re-enable and clear all state
+  rt.scores()            - Show score breakdown for all videos
+  rt.whyHidden(index)    - Explain why a video is hidden
+  rt.whyBoosted(index)   - Show score breakdown for a video
   rt.help()              - Show this help
 `);
       break;
@@ -810,4 +939,4 @@ window.addEventListener("message", function(event) {
   }
 });
 
-console.log("[Rerank] Ready. Paste this for test commands: var rt={shuffle:()=>window.postMessage({type:'RERANK_TEST',command:'shuffle'},'*'),reverse:()=>window.postMessage({type:'RERANK_TEST',command:'reverse'},'*'),boostChannel:a=>window.postMessage({type:'RERANK_TEST',command:'boostChannel',arg:a},'*'),boostKeyword:a=>window.postMessage({type:'RERANK_TEST',command:'boostKeyword',arg:a},'*'),hideKeyword:a=>window.postMessage({type:'RERANK_TEST',command:'hideKeyword',arg:a},'*'),reset:()=>window.postMessage({type:'RERANK_TEST',command:'reset'},'*'),list:()=>window.postMessage({type:'RERANK_TEST',command:'list'},'*'),run:()=>window.postMessage({type:'RERANK_TEST',command:'run'},'*'),status:()=>window.postMessage({type:'RERANK_TEST',command:'status'},'*'),stopLoading:()=>window.postMessage({type:'RERANK_TEST',command:'stopLoading'},'*'),resumeLoading:()=>window.postMessage({type:'RERANK_TEST',command:'resumeLoading'},'*'),enable:()=>window.postMessage({type:'RERANK_TEST',command:'enable'},'*'),help:()=>window.postMessage({type:'RERANK_TEST',command:'help'},'*')}; rt.help()");
+console.log("[Rerank] Ready. Paste this for test commands: var rt={shuffle:()=>window.postMessage({type:'RERANK_TEST',command:'shuffle'},'*'),reverse:()=>window.postMessage({type:'RERANK_TEST',command:'reverse'},'*'),boostChannel:a=>window.postMessage({type:'RERANK_TEST',command:'boostChannel',arg:a},'*'),boostKeyword:a=>window.postMessage({type:'RERANK_TEST',command:'boostKeyword',arg:a},'*'),hideKeyword:a=>window.postMessage({type:'RERANK_TEST',command:'hideKeyword',arg:a},'*'),reset:()=>window.postMessage({type:'RERANK_TEST',command:'reset'},'*'),list:()=>window.postMessage({type:'RERANK_TEST',command:'list'},'*'),run:()=>window.postMessage({type:'RERANK_TEST',command:'run'},'*'),status:()=>window.postMessage({type:'RERANK_TEST',command:'status'},'*'),stopLoading:()=>window.postMessage({type:'RERANK_TEST',command:'stopLoading'},'*'),resumeLoading:()=>window.postMessage({type:'RERANK_TEST',command:'resumeLoading'},'*'),enable:()=>window.postMessage({type:'RERANK_TEST',command:'enable'},'*'),scores:()=>window.postMessage({type:'RERANK_TEST',command:'scores'},'*'),whyHidden:a=>window.postMessage({type:'RERANK_TEST',command:'whyHidden',arg:a},'*'),whyBoosted:a=>window.postMessage({type:'RERANK_TEST',command:'whyBoosted',arg:a},'*'),help:()=>window.postMessage({type:'RERANK_TEST',command:'help'},'*')}; rt.help()");
