@@ -35,6 +35,11 @@ const DEBUG = false;
 const MAX_CARDS = 25;
 const STOP_LOADING_AFTER_MAX = true;
 
+const DEFAULT_BLOCKED_KEYWORDS = ["prank", "gone wrong", "you won't believe", "shocking", "clickbait", "NOT CLICKBAIT"];
+const DEFAULT_BOOSTED_KEYWORDS = ["tutorial", "explained", "how to", "documentary", "educational", "deep dive"];
+const DEFAULT_BLOCKED_CHANNELS = [];
+const DEFAULT_BOOSTED_CHANNELS = [];
+
 // Logging helper - only logs when DEBUG is true
 function log(...args) {
   if (DEBUG) console.log("[Rerank]", ...args);
@@ -465,7 +470,7 @@ function debugLogCards(cards) {
 function runPipeline() {
   if (isProcessing) return;
   
-  chrome.storage.local.get(["enabled"], (result) => {
+  chrome.storage.local.get(["enabled", "blockedKeywords", "boostedKeywords", "blockedChannels", "boostedChannels"], (result) => {
     if (result.enabled === false) {
       log("Extension is disabled");
       document.documentElement.classList.remove("rerank-active");
@@ -475,6 +480,12 @@ function runPipeline() {
       processedVideoIds.clear();
       return;
     }
+
+    // Apply user settings (fall back to defaults if storage is empty)
+    BLOCK_RULES.blockedKeywords = result.blockedKeywords || DEFAULT_BLOCKED_KEYWORDS;
+    BLOCK_RULES.blockedChannels = result.blockedChannels || DEFAULT_BLOCKED_CHANNELS;
+    BOOST_RULES.boostedKeywords = result.boostedKeywords || DEFAULT_BOOSTED_KEYWORDS;
+    BOOST_RULES.boostedChannels = result.boostedChannels || DEFAULT_BOOSTED_CHANNELS;
 
     document.documentElement.classList.add("rerank-active");
     isProcessing = true;
@@ -608,6 +619,19 @@ observer.observe(document.body, {
 });
 
 runPipeline();
+
+// ============================================================
+// SETTINGS CHANGE LISTENER - Re-run pipeline when user saves new settings
+// ============================================================
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") return;
+  if (changes.blockedKeywords || changes.boostedKeywords || changes.blockedChannels || changes.boostedChannels) {
+    log("Settings changed, re-running pipeline...");
+    processedVideoIds.clear();
+    runPipeline();
+  }
+});
 
 // ============================================================
 // TESTING INTERFACE - Uses window.postMessage for communication

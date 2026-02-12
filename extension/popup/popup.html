@@ -25,16 +25,32 @@
       </div>
     </div>
 
-    <!-- Stretch goal: settings UI -->
-    <!--
-    <h2>Blocked Keywords</h2>
-    <textarea id="blocked-keywords" placeholder="One keyword per line"></textarea>
+    <div class="settings-divider"></div>
 
-    <h2>Boosted Keywords</h2>
-    <textarea id="boosted-keywords" placeholder="One keyword per line"></textarea>
+    <div class="settings-header" id="settings-toggle">
+      <span>Settings</span>
+      <span class="toggle-arrow" id="toggle-arrow">&#9660;</span>
+    </div>
 
-    <button id="save">Save Settings</button>
-    -->
+    <div class="settings-section" id="settings-section">
+      <label class="field-label" for="blocked-keywords">Blocked Keywords</label>
+      <textarea id="blocked-keywords" rows="4" placeholder="one per line"></textarea>
+
+      <label class="field-label" for="boosted-keywords">Boosted Keywords</label>
+      <textarea id="boosted-keywords" rows="4" placeholder="one per line"></textarea>
+
+      <label class="field-label" for="blocked-channels">Blocked Channels</label>
+      <textarea id="blocked-channels" rows="4" placeholder="one per line"></textarea>
+
+      <label class="field-label" for="boosted-channels">Boosted Channels</label>
+      <textarea id="boosted-channels" rows="4" placeholder="one per line"></textarea>
+
+      <div class="settings-buttons">
+        <button id="save-settings" class="btn-save">Save Settings</button>
+        <button id="reset-settings" class="btn-reset">Reset to Defaults</button>
+      </div>
+      <span class="save-status" id="save-status"></span>
+    </div>
   </div>
 
   <script src="popup.js"></script>
