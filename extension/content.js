@@ -513,6 +513,16 @@ function reorderVideos(cards) {
     boostedCount: boostedCount
   });
 
+  // Update toolbar badge
+  try {
+    chrome.runtime.sendMessage({
+      type: 'updateBadge',
+      hiddenCount: hiddenCount
+    });
+  } catch (e) {
+    // Badge update is non-critical
+  }
+
   log("Hidden:", hiddenCount, "Boosted:", boostedCount);
 }
 
@@ -547,6 +557,9 @@ function runPipeline() {
       document.querySelectorAll(".rerank-hidden, .rerank-boosted").forEach((el) => {
         el.classList.remove("rerank-hidden", "rerank-boosted");
       });
+      try {
+        chrome.runtime.sendMessage({ type: 'extensionDisabled' });
+      } catch (e) {}
       processedVideoIds.clear();
       return;
     }
