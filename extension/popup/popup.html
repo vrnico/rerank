@@ -6,12 +6,48 @@
 </head>
 <body>
   <div class="container">
-    <h1>Rerank Everything</h1>
-    <p class="subtitle">Take back your feed</p>
+    <div class="header-row">
+      <img src="../icons/icon.png" alt="Rerank Everything" class="header-logo">
+      <div>
+        <h1>Rerank Everything</h1>
+        <p class="subtitle">Take back your feed</p>
+      </div>
+    </div>
 
     <div class="toggle-row">
       <label for="enabled">Extension Enabled</label>
       <input type="checkbox" id="enabled" checked>
+    </div>
+
+    <div class="mode-section">
+      <label class="section-label">Feed Mode</label>
+      <div class="mode-grid">
+        <button class="mode-btn" data-mode="off">
+          <span class="mode-icon">x</span>
+          <span class="mode-name">Off</span>
+        </button>
+        <button class="mode-btn" data-mode="growth">
+          <span class="mode-icon">^</span>
+          <span class="mode-name">Growth</span>
+        </button>
+        <button class="mode-btn" data-mode="music">
+          <span class="mode-icon">~</span>
+          <span class="mode-name">Music</span>
+        </button>
+        <button class="mode-btn" data-mode="news">
+          <span class="mode-icon">!</span>
+          <span class="mode-name">News</span>
+        </button>
+        <button class="mode-btn" data-mode="tech">
+          <span class="mode-icon">&gt;</span>
+          <span class="mode-name">Tech</span>
+        </button>
+        <button class="mode-btn" data-mode="custom">
+          <span class="mode-icon">*</span>
+          <span class="mode-name">Custom</span>
+        </button>
+      </div>
+      <p class="mode-description" id="mode-description">Select a mode to reshape your feed</p>
     </div>
 
     <div class="stats">
@@ -25,29 +61,39 @@
       </div>
     </div>
 
+    <div class="hidden-list-section" id="hidden-list-section">
+      <div class="settings-header" id="hidden-list-toggle">
+        <span>What was hidden?</span>
+        <span class="toggle-arrow" id="hidden-list-arrow">&#9660;</span>
+      </div>
+      <div class="hidden-list" id="hidden-list"></div>
+    </div>
+
     <div class="settings-divider"></div>
 
     <div class="settings-header" id="settings-toggle">
-      <span>Settings</span>
+      <span>Custom Keywords</span>
       <span class="toggle-arrow" id="toggle-arrow">&#9660;</span>
     </div>
 
     <div class="settings-section" id="settings-section">
+      <p class="settings-hint">These are used in Custom mode, or added on top of any active mode.</p>
+
       <label class="field-label" for="blocked-keywords">Blocked Keywords</label>
-      <textarea id="blocked-keywords" rows="4" placeholder="one per line"></textarea>
+      <textarea id="blocked-keywords" rows="3" placeholder="one per line"></textarea>
 
       <label class="field-label" for="boosted-keywords">Boosted Keywords</label>
-      <textarea id="boosted-keywords" rows="4" placeholder="one per line"></textarea>
+      <textarea id="boosted-keywords" rows="3" placeholder="one per line"></textarea>
 
       <label class="field-label" for="blocked-channels">Blocked Channels</label>
-      <textarea id="blocked-channels" rows="4" placeholder="one per line"></textarea>
+      <textarea id="blocked-channels" rows="3" placeholder="one per line"></textarea>
 
       <label class="field-label" for="boosted-channels">Boosted Channels</label>
-      <textarea id="boosted-channels" rows="4" placeholder="one per line"></textarea>
+      <textarea id="boosted-channels" rows="3" placeholder="one per line"></textarea>
 
       <div class="settings-buttons">
-        <button id="save-settings" class="btn-save">Save Settings</button>
-        <button id="reset-settings" class="btn-reset">Reset to Defaults</button>
+        <button id="save-settings" class="btn-save">Save</button>
+        <button id="reset-settings" class="btn-reset">Reset</button>
       </div>
       <span class="save-status" id="save-status"></span>
     </div>

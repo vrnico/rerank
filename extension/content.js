@@ -49,177 +49,294 @@ function log(...args) {
 let isProcessing = false;
 let processedVideoIds = new Set();
 let loadingStopped = false;
+let forceReprocess = false;  // Set true when mode/settings change to bypass cache
+let currentUrl = location.href;  // Track URL for SPA navigation detection
+let pendingReprocess = false;
+let ignoreNextMutations = false;  // Prevent observer from firing during our own DOM reordering
 
 console.log("[Rerank] Ready. DEBUG=" + DEBUG + ", MAX_CARDS=" + MAX_CARDS + ", STOP_LOADING_AFTER_MAX=" + STOP_LOADING_AFTER_MAX);
 
 // ============================================================
-// SELECTORS - Based on DeArrow's comprehensive YouTube DOM knowledge
-// These handle desktop, mobile, and various YouTube layouts
+// LOADING INDICATOR - Shows when extension is processing
+// ============================================================
+
+function showLoadingIndicator() {
+  let indicator = document.getElementById("rerank-loading");
+  if (!indicator) {
+    indicator = document.createElement("div");
+    indicator.id = "rerank-loading";
+    indicator.innerHTML = '<span class="rerank-loading-dot"></span> Reranking feed...';
+    indicator.style.cssText = "position:fixed;bottom:16px;right:16px;background:rgba(26,26,46,0.92);color:#4caf50;padding:8px 18px;border-radius:20px;font-size:13px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;z-index:99999;pointer-events:none;display:flex;align-items:center;gap:8px;box-shadow:0 2px 12px rgba(0,0,0,0.4);backdrop-filter:blur(6px);transition:opacity 0.3s ease;";
+    document.body.appendChild(indicator);
+  }
+  indicator.style.opacity = "1";
+  indicator.style.display = "flex";
+}
+
+function hideLoadingIndicator() {
+  const indicator = document.getElementById("rerank-loading");
+  if (indicator) {
+    indicator.style.opacity = "0";
+    setTimeout(() => { if (indicator) indicator.style.display = "none"; }, 300);
+  }
+}
+
+function showDoneIndicator(hiddenCount, boostedCount) {
+  let indicator = document.getElementById("rerank-loading");
+  if (!indicator) {
+    indicator = document.createElement("div");
+    indicator.id = "rerank-loading";
+    indicator.style.cssText = "position:fixed;bottom:16px;right:16px;background:rgba(26,26,46,0.92);color:#4caf50;padding:8px 18px;border-radius:20px;font-size:13px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;z-index:99999;pointer-events:none;display:flex;align-items:center;gap:8px;box-shadow:0 2px 12px rgba(0,0,0,0.4);backdrop-filter:blur(6px);transition:opacity 0.3s ease;";
+    document.body.appendChild(indicator);
+  }
+  indicator.innerHTML = "&#10003; Reranked! " + boostedCount + " boosted" + (hiddenCount > 0 ? ", " + hiddenCount + " hidden" : "");
+  indicator.style.color = "#4caf50";
+  indicator.style.opacity = "1";
+  indicator.style.display = "flex";
+  setTimeout(() => {
+    hideLoadingIndicator();
+  }, 2500);
+}
+
+// ============================================================
+// SELECTORS — Verified against live YouTube DOM (Feb 2026)
+//
+// YouTube uses TWO different card systems:
+// 1. Legacy renderers: ytd-rich-item-renderer, ytd-video-renderer
+//    (homepage feed, search results)
+// 2. Modern lockups: yt-lockup-view-model
+//    (watch page sidebar, some search results, shelves)
+//
+// We handle both with separate extraction paths.
 // ============================================================
 
 const VIDEO_CARD_SELECTORS = [
+  // Legacy renderers (homepage + search)
   "ytd-rich-item-renderer",
   "ytd-video-renderer",
   "ytd-compact-video-renderer",
   "ytd-grid-video-renderer",
-  "ytd-playlist-video-renderer",
-  "ytd-compact-playlist-renderer",
-  "ytd-rich-grid-media",
-  "ytd-movie-renderer",
-  "ytd-compact-movie-renderer",
-  "ytd-grid-movie-renderer",
-  "ytd-radio-renderer",
-  "ytd-compact-radio-renderer",
-  "ytd-playlist-renderer",
-  "ytd-grid-playlist-renderer",
   "ytd-reel-item-renderer",
-  "ytd-structured-description-video-lockup-renderer",
+  // Modern lockup (sidebar + shelves) — but NOT ads
   "yt-lockup-view-model"
 ].join(", ");
 
-const THUMBNAIL_SELECTORS = [
-  "ytd-thumbnail:not([hidden]) img",
-  "ytd-playlist-thumbnail yt-image:not(.blurred-image) img",
-  "yt-img-shadow.ytd-hero-playlist-thumbnail-renderer img",
-  "yt-thumbnail-view-model *:not(.ytThumbnailViewModelBlurredImage) img",
-  ".ux-thumb-wrap img",
-  "yt-img-shadow img",
-  "img.video-thumbnail-img"
-];
-
-const TITLE_SELECTORS = [
-  "#video-title",
-  "#movie-title",
-  "#description #title",
-  ".yt-lockup-metadata-view-model-wiz__title .yt-core-attributed-string",
-  ".yt-lockup-metadata-view-model__title .yt-core-attributed-string",
-  ".ShortsLockupViewModelHostMetadataTitle .yt-core-attributed-string",
-  ".title",
-  ".yt-uix-tile-link",
-  ".lohp-video-link"
-];
-
-const CHANNEL_SELECTORS = [
-  "ytd-channel-name #text",
-  "ytd-channel-name yt-formatted-string",
-  "#channel-name #text",
-  "#channel-name yt-formatted-string",
-  ".channel-name",
-  ".yt-channel-title",
-  "ytd-video-meta-block ytd-channel-name a",
-  "yt-formatted-string.ytd-channel-name"
-];
-
 // ============================================================
 // EXTRACTION FUNCTIONS
+// Each function tries multiple selector strategies to handle
+// both legacy renderers and modern lockup view models.
 // ============================================================
 
+function isAdCard(cardElement) {
+  // Modern lockup ads contain feed-ad-metadata-view-model or ad-badge
+  if (cardElement.querySelector("feed-ad-metadata-view-model")) return true;
+  if (cardElement.querySelector("ad-badge-view-model")) return true;
+  // Legacy ads have ytd-promoted-sparkles-web-renderer or similar
+  if (cardElement.querySelector("[class*='promoted'], [class*='sparkles']")) return true;
+  // Check for "Sponsored" text in badge
+  const badges = cardElement.querySelectorAll("badge-shape");
+  for (const badge of badges) {
+    if (badge.textContent && badge.textContent.trim().toLowerCase() === "sponsored") return true;
+  }
+  return false;
+}
+
+function extractTitleEl(cardElement) {
+  const selectors = [
+    // Legacy: ytd-video-renderer, ytd-rich-item-renderer
+    "#video-title",
+    "a#video-title yt-formatted-string",
+    "#movie-title",
+    // Modern lockup: yt-lockup-view-model
+    "a.yt-lockup-metadata-view-model__title",
+    ".yt-lockup-metadata-view-model__title .yt-core-attributed-string",
+    "h3.yt-lockup-metadata-view-model__heading-reset a",
+    // Shorts
+    ".ShortsLockupViewModelHostMetadataTitle .yt-core-attributed-string",
+    // Fallbacks
+    "h3 a",
+    ".title"
+  ];
+  for (const selector of selectors) {
+    const el = cardElement.querySelector(selector);
+    if (el && el.textContent && el.textContent.trim().length > 0) return el;
+  }
+  return null;
+}
+
+function extractChannelName(cardElement) {
+  const selectors = [
+    // Modern lockup: first metadata row is the channel name
+    "yt-content-metadata-view-model .yt-content-metadata-view-model__metadata-row:first-child .yt-core-attributed-string",
+    "yt-lockup-metadata-view-model .yt-content-metadata-view-model__metadata-row:first-child span",
+    // Legacy: ytd-video-renderer / ytd-rich-item-renderer
+    "ytd-channel-name yt-formatted-string#text",
+    "ytd-channel-name #text",
+    "ytd-channel-name yt-formatted-string",
+    "#channel-name yt-formatted-string",
+    // Legacy meta block
+    "ytd-video-meta-block ytd-channel-name a",
+    "yt-formatted-string.ytd-channel-name",
+    // Fallback: the channel-name container itself
+    "#channel-name",
+    "ytd-channel-name"
+  ];
+  for (const selector of selectors) {
+    const el = cardElement.querySelector(selector);
+    if (el) {
+      // textContent works even when innerText/text don't (custom elements)
+      const text = (el.textContent || "").trim();
+      if (text.length > 0 && text.length < 100) return text;
+    }
+  }
+  return null;
+}
+
+function extractVideoLink(cardElement) {
+  const selectors = [
+    // Legacy
+    "a#thumbnail[href*='watch']",
+    "a#video-title[href*='watch']",
+    "a#thumbnail[href*='shorts']",
+    // Modern lockup
+    "a.yt-lockup-view-model__content-image[href*='watch']",
+    "a.yt-lockup-view-model__content-image[href*='shorts']",
+    "a.yt-lockup-metadata-view-model__title[href*='watch']",
+    // Generic fallbacks
+    "a[href*='watch?v=']",
+    "a[href*='/shorts/']"
+  ];
+  for (const selector of selectors) {
+    const link = cardElement.querySelector(selector);
+    if (link && link.href) {
+      // Skip google ad redirect URLs
+      if (link.href.includes("googleadservices.com")) continue;
+      return link;
+    }
+  }
+  return null;
+}
+
+function extractVideoId(cardElement, linkEl) {
+  // First try: extract from link href (most reliable, always a video ID)
+  if (linkEl && linkEl.href) {
+    const url = linkEl.href;
+    const watchMatch = url.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+    if (watchMatch) return watchMatch[1];
+    const shortsMatch = url.match(/\/shorts\/([a-zA-Z0-9_-]{11})/);
+    if (shortsMatch) return shortsMatch[1];
+  }
+
+  // Second try: content-id class on modern lockup (may be playlist ID, but better than nothing)
+  const innerDiv = cardElement.querySelector("div[class*='content-id-']");
+  if (innerDiv) {
+    const match = innerDiv.className.match(/content-id-([a-zA-Z0-9_-]{11})/);
+    if (match) return match[1];
+  }
+
+  // Third try: any watch link inside the card
+  const anyLink = cardElement.querySelector("a[href*='watch?v=']");
+  if (anyLink) {
+    const m = anyLink.href.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+    if (m) return m[1];
+  }
+
+  return null;
+}
+
 function extractThumbnailImg(cardElement) {
-  for (const selector of THUMBNAIL_SELECTORS) {
+  const selectors = [
+    // Legacy
+    "ytd-thumbnail:not([hidden]) img[src]",
+    "yt-img-shadow img[src]",
+    // Modern lockup
+    "yt-thumbnail-view-model img[src]",
+    ".ytThumbnailViewModelImage img[src]",
+    // Generic
+    "img[src*='ytimg.com']",
+    "img[src*='i.ytimg']"
+  ];
+  for (const selector of selectors) {
     const img = cardElement.querySelector(selector);
-    if (img && img.src) return img;
+    if (img && img.src && img.src.startsWith("http")) return img;
   }
   return null;
 }
 
 function extractThumbnailContainer(cardElement) {
-  const containerSelectors = [
+  const selectors = [
     "ytd-thumbnail",
-    "ytd-playlist-thumbnail",
     "yt-thumbnail-view-model",
-    ".ux-thumb-wrap",
-    ".thumbnail-container"
+    ".ytThumbnailViewModelImage"
   ];
-  
-  for (const selector of containerSelectors) {
+  for (const selector of selectors) {
     const container = cardElement.querySelector(selector);
     if (container) return container;
   }
   return null;
 }
 
-function extractTitleEl(cardElement) {
-  for (const selector of TITLE_SELECTORS) {
-    const el = cardElement.querySelector(selector);
-    if (el && el.textContent) return el;
-  }
-  return null;
-}
-
-function extractChannelName(cardElement) {
-  for (const selector of CHANNEL_SELECTORS) {
-    const el = cardElement.querySelector(selector);
-    if (el && el.textContent) {
-      return el.textContent.trim();
-    }
-  }
-  return null;
-}
-
 function extractChannelLogo(cardElement) {
-  const logoSelectors = [
-    "ytd-channel-avatar img",
-    "yt-img-shadow.channel-avatar img",
-    "ytd-channel-name img",
-    "#channel-thumbnail img",
-    "a.yt-simple-endpoint img",
-    ".channel-avatar img"
+  const selectors = [
+    // Legacy
+    "#channel-thumbnail img[src]",
+    "ytd-channel-avatar img[src]",
+    // Modern lockup — avatar inside metadata
+    "yt-lockup-metadata-view-model .yt-spec-avatar-shape img[src]",
+    "yt-decorated-avatar-view-model img[src]",
+    "yt-avatar-shape img[src]",
+    // Generic
+    "a.yt-simple-endpoint img[src]"
   ];
-  
-  for (const selector of logoSelectors) {
+  for (const selector of selectors) {
     const img = cardElement.querySelector(selector);
-    if (img && img.src) return img;
+    if (img && img.src && img.src.startsWith("http")) return img;
   }
-  return null;
-}
-
-function extractVideoLink(cardElement) {
-  const linkSelectors = [
-    "a#thumbnail",
-    "a#video-title",
-    "a[href*='watch?v=']",
-    "a[href*='shorts/']",
-    "a.yt-uix-tile-link",
-    "a.yt-simple-endpoint"
-  ];
-  
-  for (const selector of linkSelectors) {
-    const link = cardElement.querySelector(selector);
-    if (link && link.href) return link;
-  }
-  return null;
-}
-
-function extractVideoId(linkEl) {
-  if (!linkEl || !linkEl.href) return null;
-  
-  const url = linkEl.href;
-  const watchMatch = url.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
-  if (watchMatch) return watchMatch[1];
-  
-  const shortsMatch = url.match(/\/shorts\/([a-zA-Z0-9_-]{11})/);
-  if (shortsMatch) return shortsMatch[1];
-  
   return null;
 }
 
 function extractViewCount(cardElement) {
-  const metadataSelectors = [
+  const selectors = [
+    // Legacy
+    "#metadata-line span.inline-metadata-item",
     "ytd-video-meta-block #metadata-line",
     "#metadata-line",
-    ".metadata-line",
-    "ytd-grid-video-renderer #metadata-line"
+    // Modern lockup — second metadata row often has view count
+    "yt-content-metadata-view-model .yt-content-metadata-view-model__metadata-row:nth-child(2) span"
   ];
-  
-  for (const selector of metadataSelectors) {
+  for (const selector of selectors) {
     const el = cardElement.querySelector(selector);
     if (el) {
       const text = el.textContent;
-      const viewMatch = text.match(/(\d[\d,.]*\s*(views?|views))/i);
+      const viewMatch = text.match(/(\d[\d,.]*\s*(views?|watching))/i);
       if (viewMatch) return viewMatch[0];
     }
   }
   return null;
+}
+
+function extractDescription(cardElement) {
+  const descSelectors = [
+    // Legacy search results often show description snippets
+    "#description-text",
+    "yt-formatted-string.metadata-snippet-text",
+    ".metadata-snippet-text",
+    ".metadata-snippet-container yt-formatted-string",
+    // Modern lockup — description text in metadata
+    ".yt-lockup-metadata-view-model__text-container",
+    // Fallback: all metadata text
+    "#metadata, #meta, ytd-video-meta-block",
+    "yt-lockup-metadata-view-model"
+  ];
+
+  for (const selector of descSelectors) {
+    const el = cardElement.querySelector(selector);
+    if (el && el.textContent && el.textContent.trim().length > 10) {
+      return el.textContent.trim();
+    }
+  }
+
+  return "";
 }
 
 // ============================================================
@@ -232,21 +349,29 @@ function scrapeVideoData() {
   const seenVideoIds = new Set();
   const cards = [];
   let duplicatesSkipped = 0;
+  let adsSkipped = 0;
   const videoElements = document.querySelectorAll(VIDEO_CARD_SELECTORS);
 
   videoElements.forEach((element) => {
     if (cards.length >= MAX_CARDS) return;
-    
+
+    // Skip ad cards (sponsored content)
+    if (isAdCard(element)) {
+      adsSkipped++;
+      return;
+    }
+
     const titleEl = extractTitleEl(element);
     if (!titleEl) return;
-    
+
     const thumbnailImg = extractThumbnailImg(element);
     const thumbnailContainer = extractThumbnailContainer(element);
     const channelName = extractChannelName(element);
     const channelLogo = extractChannelLogo(element);
     const linkEl = extractVideoLink(element);
-    const videoId = extractVideoId(linkEl);
+    const videoId = extractVideoId(element, linkEl);
     const viewCount = extractViewCount(element);
+    const description = extractDescription(element);
 
     if (videoId && seenVideoIds.has(videoId)) {
       duplicatesSkipped++;
@@ -271,7 +396,8 @@ function scrapeVideoData() {
         thumbnailSrc: thumbnailImg?.src || null,
         channelLogoSrc: channelLogo?.src || null,
         videoId: videoId,
-        viewCount: viewCount
+        viewCount: viewCount,
+        description: description
       },
       visible: true,
       score: 0,
@@ -279,41 +405,59 @@ function scrapeVideoData() {
     });
   });
 
-  log("Duplicates skipped:", duplicatesSkipped);
-  log("Unique cards extracted:", cards.length, "(max:", MAX_CARDS + ")");
+  log("Duplicates skipped:", duplicatesSkipped, "Ads skipped:", adsSkipped);
+  console.log("[Rerank] Scraped " + cards.length + " video cards (skipped " + duplicatesSkipped + " dupes, " + adsSkipped + " ads)");
 
   return cards;
 }
 
 // ============================================================
 // FIND CONTAINER
-// YouTube uses different container layouts for different pages
+// Verified against real YouTube DOM (Feb 2026):
+//   Homepage:  ytd-rich-grid-renderer > #contents > ytd-rich-item-renderer
+//   Search:    ytd-item-section-renderer > #contents > ytd-video-renderer
+//   Sidebar:   ytd-watch-next-secondary-results-renderer > #items > yt-lockup-view-model
+//
+// Strategy: walk UP from the card to find a known renderer,
+// then return its #contents or #items child as the container.
+// This ensures appendChild() moves cards within the correct
+// layout container, not outside it.
 // ============================================================
 
 function findContainer(card) {
-  let container = card.dom.card.parentElement;
-  
-  while (container) {
-    const tagName = container.tagName.toLowerCase();
-    
+  let el = card.dom.card.parentElement;
+  if (!el) return null;
+
+  // Walk up max 6 levels to find a known YouTube container
+  for (let i = 0; i < 6 && el; i++) {
+    const tag = el.tagName ? el.tagName.toLowerCase() : "";
+
     if (
-      tagName === "ytd-rich-grid-renderer" ||
-      tagName === "ytd-item-section-renderer" ||
-      tagName === "ytd-section-list-renderer" ||
-      tagName === "ytd-watch-next-secondary-results-renderer" ||
-      tagName === "ytd-shelf-renderer" ||
-      tagName === "ytd-expanded-shelf-contents-renderer" ||
-      tagName === "ytd-grid-renderer" ||
-      tagName === "ytd-playlist-panel-renderer" ||
-      tagName.startsWith("ytd-") && container.getAttribute("role") === "main"
+      tag === "ytd-rich-grid-renderer" ||
+      tag === "ytd-item-section-renderer" ||
+      tag === "ytd-section-list-renderer" ||
+      tag === "ytd-watch-next-secondary-results-renderer" ||
+      tag === "ytd-grid-renderer" ||
+      tag === "ytd-playlist-panel-renderer" ||
+      tag === "ytd-shelf-renderer"
     ) {
-      return container;
+      // Return the #contents or #items child (where cards actually live)
+      const contents = el.querySelector(":scope > #contents, :scope > #items");
+      return contents || el;
     }
-    
-    if (tagName === "body") break;
-    container = container.parentElement;
+
+    // Also check for id-based containers (e.g., div#items)
+    const elId = el.id;
+    if (elId === "items" || elId === "contents") {
+      // Verify this container actually has video cards as children
+      const childCount = el.children.length;
+      if (childCount >= 2) return el;
+    }
+
+    el = el.parentElement;
   }
-  
+
+  // Fallback: direct parent
   return card.dom.card.parentElement;
 }
 
@@ -326,8 +470,6 @@ const BLOCK_RULES = {
   blockedChannels: [],
   blockedKeywords: []
 };
-
-const patternFiltersEnabled = true;
 
 // ============================================================
 // PATTERN DETECTION - Smart clickbait and quality filters
@@ -369,25 +511,35 @@ function filterCards(cards) {
     const titleLower = card.data.title.toLowerCase();
     const channelLower = card.data.channelName.toLowerCase();
 
-    const channelBlocked = BLOCK_RULES.blockedChannels.some((ch) =>
-      channelLower.includes(ch.toLowerCase())
+    // Only EXPLICIT block rules hide videos
+    const matchedChannel = BLOCK_RULES.blockedChannels.find((ch) =>
+      ch && channelLower.includes(ch.toLowerCase())
+    );
+    const matchedKeyword = BLOCK_RULES.blockedKeywords.find((kw) =>
+      kw && titleLower.includes(kw.toLowerCase())
     );
 
-    const keywordBlocked = BLOCK_RULES.blockedKeywords.some((kw) =>
-      titleLower.includes(kw.toLowerCase())
-    );
-
+    // Detect patterns for scoring (but don't hide based on them)
     card.patterns = detectPatterns(card.data.title);
-    const patternBlocked = patternFiltersEnabled && card.patterns.length > 0;
 
-    card.visible = !channelBlocked && !keywordBlocked && !patternBlocked;
+    if (matchedChannel) {
+      card.visible = false;
+      card.hiddenReason = "Blocked channel: " + matchedChannel;
+    } else if (matchedKeyword) {
+      card.visible = false;
+      card.hiddenReason = "Blocked keyword: " + matchedKeyword;
+    } else {
+      card.visible = true;
+    }
     return card;
   });
 }
 
 // ============================================================
 // STEP 3: RERANKER
-// Score videos and sort them (scoring logic to be implemented later)
+// Score videos and SORT them. Matching content floats to top,
+// non-matching sinks to bottom. ONLY explicitly blocked content
+// gets hidden — we RERANK, we don't hide the whole feed.
 // ============================================================
 
 const BOOST_RULES = {
@@ -398,61 +550,118 @@ const BOOST_RULES = {
 function rerankCards(cards) {
   return cards
     .map((card) => {
-      if (!card.visible) return card;
+      if (!card.visible) return card; // already blocked by filterCards
 
       let score = 0;
       const titleLower = card.data.title.toLowerCase();
       const channelLower = card.data.channelName.toLowerCase();
+      const searchText = (titleLower + " " + (card.data.description || "").toLowerCase() + " " + channelLower);
 
       const keywordBoosts = [];
       const penalties = [];
-      let channelBoost = false;
 
+      // Boost matching keywords
       BOOST_RULES.boostedKeywords.forEach((kw) => {
-        if (titleLower.includes(kw.toLowerCase())) {
-          score += 10;
-          keywordBoosts.push(kw);
+        const kwLower = kw.toLowerCase();
+        if (searchText.includes(kwLower)) {
+          if (titleLower.includes(kwLower)) {
+            score += 15;
+            keywordBoosts.push(kw + " (title +15)");
+          } else {
+            score += 8;
+            keywordBoosts.push(kw + " (desc +8)");
+          }
         }
       });
 
+      // Boost matching channels
       BOOST_RULES.boostedChannels.forEach((ch) => {
         if (channelLower.includes(ch.toLowerCase())) {
-          score += 20;
-          channelBoost = true;
+          score += 25;
+          keywordBoosts.push(ch + " (channel +25)");
         }
       });
 
-      // Apply pattern penalties
+      // Pattern penalties (clickbait detection)
       const patterns = card.patterns || detectPatterns(card.data.title);
       patterns.forEach((pattern) => {
         if (pattern === "ALL_CAPS") {
-          score -= 15;
-          penalties.push("ALL_CAPS (-15)");
+          score -= 10;
+          penalties.push("ALL_CAPS (-10)");
         } else if (pattern === "EXCESSIVE_PUNCTUATION") {
-          score -= 10;
-          penalties.push("EXCESSIVE_PUNCTUATION (-10)");
+          score -= 5;
+          penalties.push("EXCESSIVE_PUNCTUATION (-5)");
         } else if (pattern.startsWith("CLICKBAIT:")) {
-          score -= 10;
-          penalties.push(pattern + " (-10)");
+          score -= 5;
+          penalties.push(pattern + " (-5)");
         }
       });
-
-      // Score floor: never go below -50
-      if (score < -50) score = -50;
 
       card.score = score;
       card.scoreBreakdown = {
         keywordBoosts: keywordBoosts,
-        channelBoost: channelBoost,
         penalties: penalties,
-        total: card.score
+        total: score
       };
+
       return card;
     })
+    // Sort: highest scores first, then by original position
     .sort((a, b) => {
       if (a.visible !== b.visible) return a.visible ? -1 : 1;
-      return b.score - a.score;
+      if (b.score !== a.score) return b.score - a.score;
+      return a.originalIndex - b.originalIndex;
     });
+}
+
+// ============================================================
+// SCORE BADGE - Visual overlay showing score + reasons on each card
+// ============================================================
+
+function addScoreBadge(card) {
+  // Remove existing badge from anywhere inside the card
+  const existing = card.dom.card.querySelector(".rerank-score-badge");
+  if (existing) existing.remove();
+
+  // Only show badges when there's something to show
+  if (card.score === 0 && (!card.scoreBreakdown || card.scoreBreakdown.keywordBoosts.length === 0)) return;
+
+  const badge = document.createElement("div");
+  badge.className = "rerank-score-badge";
+
+  const scoreColor = card.score > 0 ? "#4caf50" : card.score < 0 ? "#e53935" : "#888";
+  const sign = card.score > 0 ? "+" : "";
+
+  let reasonText = "";
+  if (card.scoreBreakdown) {
+    const reasons = [];
+    if (card.scoreBreakdown.keywordBoosts.length > 0) {
+      reasons.push(card.scoreBreakdown.keywordBoosts.slice(0, 3).join(", "));
+    }
+    if (card.scoreBreakdown.penalties.length > 0) {
+      reasons.push(card.scoreBreakdown.penalties.slice(0, 2).join(", "));
+    }
+    reasonText = reasons.join(" | ");
+  }
+
+  badge.innerHTML = '<span style="color:' + scoreColor + ';font-weight:bold;font-size:14px;">' + sign + card.score + '</span>' +
+    (reasonText ? '<span style="color:#ccc;font-size:10px;margin-left:6px;">' + reasonText + '</span>' : '');
+
+  // Place badge inside the thumbnail container for maximum visibility.
+  // YouTube's own duration badges live there, so this position is never clipped.
+  // Fall back to #dismissible (inner card wrapper), then the card itself.
+  const target = card.dom.thumbnailContainer
+    || card.dom.card.querySelector("#dismissible")
+    || card.dom.card;
+
+  // Force positioning context and prevent overflow clipping
+  target.style.setProperty("position", "relative", "important");
+  target.style.setProperty("overflow", "visible", "important");
+
+  // The border color indicates score polarity at a glance
+  badge.style.cssText = "position:absolute !important;bottom:4px !important;left:4px !important;background:rgba(0,0,0,0.92) !important;color:white !important;padding:4px 10px !important;border-radius:6px !important;z-index:2147483647 !important;font-family:-apple-system,sans-serif !important;font-size:11px !important;max-width:90% !important;white-space:nowrap !important;text-overflow:ellipsis !important;pointer-events:none !important;border:1px solid " + scoreColor + " !important;box-shadow:0 2px 8px rgba(0,0,0,0.5) !important;";
+
+  target.appendChild(badge);
 }
 
 // ============================================================
@@ -463,32 +672,40 @@ function rerankCards(cards) {
 function reorderVideos(cards) {
   if (cards.length === 0) return;
 
+  // Prevent observer from re-triggering pipeline during our DOM manipulation
+  ignoreNextMutations = true;
+
+  // Group cards by their actual DOM parent element (not string keys)
+  // This ensures cards in different containers are reordered independently
   const containerGroups = new Map();
-  
+
   cards.forEach((card) => {
     const container = findContainer(card);
     if (!container) return;
-    
-    const key = container.tagName + "_" + container.className;
-    if (!containerGroups.has(key)) {
-      containerGroups.set(key, { container, cards: [] });
+
+    if (!containerGroups.has(container)) {
+      containerGroups.set(container, []);
     }
-    containerGroups.get(key).cards.push(card);
+    containerGroups.get(container).push(card);
   });
 
-  containerGroups.forEach((group) => {
-    const { container, cards: groupCards } = group;
-    
+  containerGroups.forEach((groupCards, container) => {
     const visibleCards = groupCards.filter((c) => c.visible);
     const hiddenCards = groupCards.filter((c) => !c.visible);
 
     visibleCards.forEach((card) => {
       card.dom.card.classList.remove("rerank-hidden");
+      card.dom.card.classList.remove("rerank-penalized");
       if (card.score > 0) {
         card.dom.card.classList.add("rerank-boosted");
       } else {
         card.dom.card.classList.remove("rerank-boosted");
       }
+      if (card.score < 0) {
+        card.dom.card.classList.add("rerank-penalized");
+      }
+      // Add or update score badge overlay
+      addScoreBadge(card);
     });
 
     hiddenCards.forEach((card) => {
@@ -505,25 +722,33 @@ function reorderVideos(cards) {
     });
   });
 
-  const hiddenCount = cards.filter((c) => !c.visible).length;
+  // Re-enable observer after a short delay to let browser process all DOM mutations
+  setTimeout(() => { ignoreNextMutations = false; }, 150);
+
+  const hiddenCards2 = cards.filter((c) => !c.visible);
+  const hiddenCount = hiddenCards2.length;
   const boostedCount = cards.filter((c) => c.visible && c.score > 0).length;
+  const hiddenTitles = hiddenCards2.map(c => {
+    const reason = c.hiddenReason || (c.patterns && c.patterns.length > 0 ? c.patterns[0] : "blocked keyword");
+    return c.data.title + " [" + reason + "]";
+  }).slice(0, 20);
 
-  chrome.storage.local.set({
-    hiddenCount: hiddenCount,
-    boostedCount: boostedCount
-  });
-
-  // Update toolbar badge
   try {
+    chrome.storage.local.set({
+      hiddenCount: hiddenCount,
+      boostedCount: boostedCount,
+      hiddenTitles: hiddenTitles
+    });
     chrome.runtime.sendMessage({
       type: 'updateBadge',
       hiddenCount: hiddenCount
     });
   } catch (e) {
-    // Badge update is non-critical
+    // Extension context may be invalidated after reload
   }
 
-  log("Hidden:", hiddenCount, "Boosted:", boostedCount);
+  // Always log results (not behind DEBUG flag) so users can see it working
+  console.log("[Rerank] Reordered " + cards.length + " videos: " + hiddenCount + " hidden, " + boostedCount + " boosted");
 }
 
 // ============================================================
@@ -549,73 +774,149 @@ function debugLogCards(cards) {
 
 function runPipeline() {
   if (isProcessing) return;
-  
-  chrome.storage.local.get(["enabled", "blockedKeywords", "boostedKeywords", "blockedChannels", "boostedChannels"], (result) => {
+  isProcessing = true;  // Set EARLY to prevent duplicate async callbacks
+
+  try {
+    chrome.storage.local.get(["enabled", "activeMode", "effectiveBlockedKeywords", "effectiveBoostedKeywords", "effectiveBlockedChannels", "effectiveBoostedChannels", "blockedKeywords", "boostedKeywords", "blockedChannels", "boostedChannels"], (result) => {
+    if (chrome.runtime.lastError) {
+      console.log("[Rerank] Extension context lost — reload the page");
+      isProcessing = false;
+      return;
+    }
     if (result.enabled === false) {
       log("Extension is disabled");
       document.documentElement.classList.remove("rerank-active");
-      document.querySelectorAll(".rerank-hidden, .rerank-boosted").forEach((el) => {
-        el.classList.remove("rerank-hidden", "rerank-boosted");
+      document.querySelectorAll(".rerank-hidden, .rerank-boosted, .rerank-penalized").forEach((el) => {
+        el.classList.remove("rerank-hidden", "rerank-boosted", "rerank-penalized");
       });
+      document.querySelectorAll(".rerank-score-badge").forEach(el => el.remove());
       try {
         chrome.runtime.sendMessage({ type: 'extensionDisabled' });
       } catch (e) {}
       processedVideoIds.clear();
+      hideLoadingIndicator();
+      isProcessing = false;
       return;
     }
 
-    // Apply user settings (fall back to defaults if storage is empty)
-    BLOCK_RULES.blockedKeywords = result.blockedKeywords || DEFAULT_BLOCKED_KEYWORDS;
-    BLOCK_RULES.blockedChannels = result.blockedChannels || DEFAULT_BLOCKED_CHANNELS;
-    BOOST_RULES.boostedKeywords = result.boostedKeywords || DEFAULT_BOOSTED_KEYWORDS;
-    BOOST_RULES.boostedChannels = result.boostedChannels || DEFAULT_BOOSTED_CHANNELS;
+    // Apply settings: use effective (mode-merged) keywords if available, else fallback to custom/defaults
+    const mode = result.activeMode || "off";
+    if (mode === "off") {
+      // Off mode: strip all rerank visuals and restore everything
+      BLOCK_RULES.blockedKeywords = [];
+      BLOCK_RULES.blockedChannels = [];
+      BOOST_RULES.boostedKeywords = [];
+      BOOST_RULES.boostedChannels = [];
+      document.documentElement.classList.remove("rerank-active");
+      document.querySelectorAll(".rerank-hidden, .rerank-boosted, .rerank-penalized").forEach(el => {
+        el.classList.remove("rerank-hidden", "rerank-boosted", "rerank-penalized");
+      });
+      document.querySelectorAll(".rerank-score-badge").forEach(el => el.remove());
+      chrome.storage.local.set({ hiddenCount: 0, boostedCount: 0, hiddenTitles: [] });
+      try { chrome.runtime.sendMessage({ type: 'updateBadge', hiddenCount: 0 }); } catch (e) {}
+      processedVideoIds.clear();
+      forceReprocess = false;
+      isProcessing = false;
+      hideLoadingIndicator();
+      log("Off mode - cleared all visuals");
+      return;
+    } else {
+      BLOCK_RULES.blockedKeywords = result.effectiveBlockedKeywords || result.blockedKeywords || DEFAULT_BLOCKED_KEYWORDS;
+      BLOCK_RULES.blockedChannels = result.effectiveBlockedChannels || result.blockedChannels || DEFAULT_BLOCKED_CHANNELS;
+      BOOST_RULES.boostedKeywords = result.effectiveBoostedKeywords || result.boostedKeywords || DEFAULT_BOOSTED_KEYWORDS;
+      BOOST_RULES.boostedChannels = result.effectiveBoostedChannels || result.boostedChannels || DEFAULT_BOOSTED_CHANNELS;
+    }
 
     document.documentElement.classList.add("rerank-active");
-    isProcessing = true;
 
-    log("Running pipeline...");
+    log("Running pipeline... mode=" + mode + " boostKW=" + BOOST_RULES.boostedKeywords.length + " blockKW=" + BLOCK_RULES.blockedKeywords.length);
 
     const videoData = scrapeVideoData();
 
     if (videoData.length === 0) {
       isProcessing = false;
+      forceReprocess = false;
+      hideLoadingIndicator();
       return;
     }
 
-    // Check if we have any NEW videos
-    let hasNewVideos = false;
-    videoData.forEach(card => {
-      if (card.data.videoId && !processedVideoIds.has(card.data.videoId)) {
-        hasNewVideos = true;
+    // On force reprocess (mode/settings change), clear all stale visual classes first
+    if (forceReprocess) {
+      document.querySelectorAll(".rerank-hidden, .rerank-boosted, .rerank-penalized").forEach(el => {
+        el.classList.remove("rerank-hidden", "rerank-boosted", "rerank-penalized");
+      });
+      document.querySelectorAll(".rerank-score-badge").forEach(el => el.remove());
+      log("Cleared stale visuals for reprocess");
+    }
+
+    // Check if we have any NEW videos (skip if force reprocess is set)
+    if (!forceReprocess) {
+      let hasNewVideos = false;
+      videoData.forEach(card => {
+        if (card.data.videoId && !processedVideoIds.has(card.data.videoId)) {
+          hasNewVideos = true;
+        }
+      });
+
+      if (!hasNewVideos && processedVideoIds.size > 0) {
+        log("No new videos and no mode change, skipping");
+        isProcessing = false;
+        hideLoadingIndicator();
+        return;
       }
-    });
-
-    // If no new videos, skip processing
-    if (!hasNewVideos && processedVideoIds.size > 0) {
-      log("No new videos, skipping");
-      isProcessing = false;
-      return;
     }
+
+    // Only show loading indicator after confirming there IS work to do
+    showLoadingIndicator();
+    forceReprocess = false;
 
     // Track all seen video IDs
     videoData.forEach(card => {
       if (card.data.videoId) processedVideoIds.add(card.data.videoId);
     });
-    
+
+    // Remove old score badges before re-rendering
+    document.querySelectorAll(".rerank-score-badge").forEach(el => el.remove());
+
     debugLogCards(videoData);
 
     const filtered = filterCards(videoData);
     const reranked = rerankCards(filtered);
     reorderVideos(reranked);
 
-    log("Feed updated! Total unique videos:", processedVideoIds.size);
+    const finalHidden = reranked.filter(c => !c.visible).length;
+    const finalBoosted = reranked.filter(c => c.visible && c.score > 0).length;
+    const finalPenalized = reranked.filter(c => c.visible && c.score < 0).length;
+
+    // Always log a summary with top scores so we can verify it's working
+    console.log("[Rerank] Done: " + reranked.length + " cards | " + finalBoosted + " boosted, " + finalPenalized + " penalized, " + finalHidden + " hidden");
+    if (finalBoosted > 0) {
+      const topBoosted = reranked.filter(c => c.score > 0).slice(0, 3).map(c => "  +" + c.score + " " + c.data.title.slice(0, 50));
+      console.log("[Rerank] Top boosted:\n" + topBoosted.join("\n"));
+    }
+
+    showDoneIndicator(finalHidden, finalBoosted);
     isProcessing = false;
+
+    // If a mode/settings change happened while we were processing, re-run immediately
+    if (pendingReprocess) {
+      pendingReprocess = false;
+      log("Processing pending reprocess from mode/settings change...");
+      forceReprocess = true;
+      processedVideoIds.clear();
+      runPipeline();
+      return;
+    }
 
     // If we've reached MAX_CARDS and STOP_LOADING_AFTER_MAX is enabled, stop YouTube
     if (STOP_LOADING_AFTER_MAX && processedVideoIds.size >= MAX_CARDS && !loadingStopped) {
       stopYouTubeLoading();
     }
   });
+  } catch (e) {
+    console.log("[Rerank] Extension context invalidated — please reload the page");
+    isProcessing = false;
+  }
 }
 
 // ============================================================
@@ -629,9 +930,10 @@ function stopYouTubeLoading() {
 
   log("Stopping YouTube from loading more videos...");
 
-  // 1. Disconnect our mutation observer to prevent re-triggering
-  observer.disconnect();
-  log(" - Disconnected mutation observer");
+  // NOTE: We do NOT disconnect the mutation observer here anymore.
+  // The observer needs to stay alive to detect YouTube SPA navigation
+  // and new content loads. Instead we just remove the sentinel elements
+  // that trigger infinite scroll.
 
   // 2. Remove YouTube's sentinel/continuation elements that trigger infinite scroll
   // These are invisible elements at the bottom that trigger loading when they enter viewport
@@ -676,12 +978,6 @@ function resumeYouTubeLoading() {
   window.rerankLoadingStopped = false;
   processedVideoIds.clear();
 
-  // Re-connect observer
-  observer.observe(document.body, {
-    childList: true,
-    subtree: true
-  });
-
   // Scroll to trigger YouTube's lazy loading
   window.scrollBy(0, 100);
   window.scrollBy(0, -100);
@@ -692,16 +988,103 @@ function resumeYouTubeLoading() {
 let debounceTimer = null;
 
 const observer = new MutationObserver(function() {
+  if (ignoreNextMutations) return;  // Skip mutations caused by our own DOM reordering
   clearTimeout(debounceTimer);
-  debounceTimer = setTimeout(runPipeline, 1500);
+  // Shorter debounce for faster responsiveness; YouTube loads cards in batches
+  debounceTimer = setTimeout(runPipeline, 800);
 });
 
-observer.observe(document.body, {
-  childList: true,
-  subtree: true
-});
+function startObserver() {
+  observer.observe(document.body, {
+    childList: true,
+    subtree: true
+  });
+}
 
+startObserver();
 runPipeline();
+
+// ============================================================
+// YOUTUBE SPA NAVIGATION DETECTION
+// YouTube is a single-page app — clicking links doesn't reload
+// the page. We must detect navigation and fully reset state.
+// ============================================================
+
+function handleNavigation() {
+  const newUrl = location.href;
+  if (newUrl === currentUrl) return;
+
+  console.log("[Rerank] Navigation detected: " + currentUrl + " → " + newUrl);
+  currentUrl = newUrl;
+
+  // Full state reset
+  isProcessing = false;
+  ignoreNextMutations = false;
+  processedVideoIds.clear();
+  forceReprocess = true;
+  loadingStopped = false;
+  window.rerankLoadingStopped = false;
+
+  // Reconnect observer (may have been disconnected by stopYouTubeLoading)
+  observer.disconnect();
+  startObserver();
+
+  // Clear all stale visuals from previous page
+  document.querySelectorAll(".rerank-hidden, .rerank-boosted, .rerank-penalized").forEach(el => {
+    el.classList.remove("rerank-hidden", "rerank-boosted", "rerank-penalized");
+  });
+  document.querySelectorAll(".rerank-score-badge").forEach(el => el.remove());
+
+  // Run pipeline after a short delay to let YouTube render the new page
+  showLoadingIndicator();
+  clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(runPipeline, 800);
+
+  // YouTube often loads content in waves — run again after longer delay
+  setTimeout(() => {
+    if (processedVideoIds.size === 0 && location.href === currentUrl) {
+      console.log("[Rerank] No videos found yet after navigation, retrying...");
+      isProcessing = false;  // Force unlock in case previous run got stuck
+      forceReprocess = true;
+      runPipeline();
+    }
+  }, 3000);
+
+  // Third attempt for very slow page loads
+  setTimeout(() => {
+    if (processedVideoIds.size === 0 && location.href === currentUrl) {
+      console.log("[Rerank] Still no videos, final retry...");
+      isProcessing = false;
+      forceReprocess = true;
+      runPipeline();
+    }
+  }, 6000);
+}
+
+// YouTube fires yt-navigate-finish when SPA navigation completes
+document.addEventListener("yt-navigate-finish", handleNavigation);
+
+// Also handle yt-page-data-updated for dynamic content updates
+document.addEventListener("yt-page-data-updated", () => {
+  log("yt-page-data-updated fired");
+  // Check if URL changed (some updates are same-page)
+  if (location.href !== currentUrl) {
+    handleNavigation();
+  } else {
+    // Same page but new data — force reprocess existing content
+    forceReprocess = true;
+    processedVideoIds.clear();
+    clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(runPipeline, 500);
+  }
+});
+
+// Fallback: poll for URL changes (catches edge cases other events miss)
+setInterval(() => {
+  if (location.href !== currentUrl) {
+    handleNavigation();
+  }
+}, 2000);
 
 // ============================================================
 // SETTINGS CHANGE LISTENER - Re-run pipeline when user saves new settings
@@ -709,9 +1092,25 @@ runPipeline();
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
-  if (changes.blockedKeywords || changes.boostedKeywords || changes.blockedChannels || changes.boostedChannels) {
-    log("Settings changed, re-running pipeline...");
-    processedVideoIds.clear();
+
+  // Only react to filter/mode keys — ignore stats keys like hiddenCount, boostedCount, hiddenTitles
+  const filterKeys = [
+    "blockedKeywords", "boostedKeywords", "blockedChannels", "boostedChannels",
+    "effectiveBlockedKeywords", "effectiveBoostedKeywords", "effectiveBlockedChannels", "effectiveBoostedChannels",
+    "activeMode", "enabled"
+  ];
+  const hasFilterChange = filterKeys.some(key => key in changes);
+  if (!hasFilterChange) return;
+
+  log("Settings/mode changed, forcing full reprocess...");
+  processedVideoIds.clear();
+  forceReprocess = true;
+
+  if (isProcessing) {
+    // Pipeline is currently running — flag it so we retry after it finishes
+    pendingReprocess = true;
+    log("Pipeline busy, queued reprocess for when it finishes");
+  } else {
     runPipeline();
   }
 });

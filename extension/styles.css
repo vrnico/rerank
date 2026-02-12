@@ -8,29 +8,22 @@
   display: none !important;
 }
 
-/* Light pink background when extension is active - proves it's running */
-html.rerank-active,
-html.rerank-active body,
-html.rerank-active ytd-app,
-html.rerank-active #content,
-html.rerank-active ytd-browse {
-  background-color: #7ec6ed !important;
-  transition: background-color 0.3s ease;
+/* NO background color change - just a subtle top border to show extension is active */
+html.rerank-active ytd-masthead#masthead {
+  border-bottom: 2px solid #4caf50 !important;
 }
 
-/* Visual indicator on boosted videos - green outline */
+/* Visual indicator on boosted videos - green left border */
 .rerank-boosted {
-  outline: 2px solid #4caf50;
-  outline-offset: -2px;
-  border-radius: 8px;
+  border-left: 4px solid #4caf50 !important;
+  border-radius: 4px;
 }
 
-/* Penalized videos - negative score indicator */
+/* Penalized videos - subtle dim */
 .rerank-penalized {
-  opacity: 0.7;
-  outline: 2px solid #e53935;
-  outline-offset: -2px;
-  border-radius: 8px;
+  opacity: 0.6;
+  border-left: 4px solid #e53935 !important;
+  border-radius: 4px;
 }
 
 /* Subtle active indicator at bottom-right of the page */
@@ -49,16 +42,30 @@ html.rerank-active ytd-browse {
   backdrop-filter: blur(4px);
 }
 
-/* Badge shown on filtered videos (stretch goal) */
-.rerank-badge {
-  position: absolute;
-  top: 8px;
-  right: 8px;
+/* Loading indicator pulsing dot */
+.rerank-loading-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
   background: #4caf50;
-  color: white;
-  padding: 2px 8px;
-  border-radius: 4px;
-  font-size: 12px;
-  font-weight: bold;
-  z-index: 1000;
+  display: inline-block;
+  animation: rerank-pulse 1s ease-in-out infinite;
+}
+
+@keyframes rerank-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.7); }
+}
+
+/* Score badge - placed inside thumbnail containers.
+   !important on everything to override YouTube's CSS. */
+.rerank-score-badge {
+  position: absolute !important;
+  bottom: 4px !important;
+  left: 4px !important;
+  z-index: 2147483647 !important;
+  pointer-events: none !important;
+  display: block !important;
+  visibility: visible !important;
+  opacity: 1 !important;
 }
