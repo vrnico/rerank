@@ -15,6 +15,7 @@ html.rerank-active ytd-app,
 html.rerank-active #content,
 html.rerank-active ytd-browse {
   background-color: #7ec6ed !important;
+  transition: background-color 0.3s ease;
 }
 
 /* Visual indicator on boosted videos - green outline */
@@ -22,6 +23,30 @@ html.rerank-active ytd-browse {
   outline: 2px solid #4caf50;
   outline-offset: -2px;
   border-radius: 8px;
+}
+
+/* Penalized videos - negative score indicator */
+.rerank-penalized {
+  opacity: 0.7;
+  outline: 2px solid #e53935;
+  outline-offset: -2px;
+  border-radius: 8px;
+}
+
+/* Subtle active indicator at bottom-right of the page */
+.rerank-status-bar {
+  position: fixed;
+  bottom: 12px;
+  right: 12px;
+  background: rgba(26, 26, 46, 0.85);
+  color: #4caf50;
+  padding: 6px 14px;
+  border-radius: 16px;
+  font-size: 12px;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  z-index: 9999;
+  pointer-events: none;
+  backdrop-filter: blur(4px);
 }
 
 /* Badge shown on filtered videos (stretch goal) */

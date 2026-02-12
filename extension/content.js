@@ -35,6 +35,11 @@ const DEBUG = false;
 const MAX_CARDS = 25;
 const STOP_LOADING_AFTER_MAX = true;
 
+const DEFAULT_BLOCKED_KEYWORDS = ["prank", "gone wrong", "you won't believe", "shocking", "clickbait", "NOT CLICKBAIT"];
+const DEFAULT_BOOSTED_KEYWORDS = ["tutorial", "explained", "how to", "documentary", "educational", "deep dive"];
+const DEFAULT_BLOCKED_CHANNELS = [];
+const DEFAULT_BOOSTED_CHANNELS = [];
+
 // Logging helper - only logs when DEBUG is true
 function log(...args) {
   if (DEBUG) console.log("[Rerank]", ...args);
@@ -322,6 +327,43 @@ const BLOCK_RULES = {
   blockedKeywords: []
 };
 
+const patternFiltersEnabled = true;
+
+// ============================================================
+// PATTERN DETECTION - Smart clickbait and quality filters
+// ============================================================
+
+function isAllCaps(title) {
+  const letters = title.replace(/[^a-zA-Z]/g, '');
+  if (letters.length < 5) return false;
+  const upperCount = (title.match(/[A-Z]/g) || []).length;
+  return upperCount / letters.length > 0.6;
+}
+
+function hasExcessivePunctuation(title) {
+  return /[!?]{3,}/.test(title) || /\.{4,}/.test(title);
+}
+
+function hasClickbaitPhrases(title) {
+  const phrases = [
+    "you won't believe", "gone wrong", "gone sexual",
+    "not clickbait", "shocking", "insane", "destroyed",
+    "exposed", "caught on camera", "emotional",
+    "must watch", "life hack", "i'm done", "it's over"
+  ];
+  const lower = title.toLowerCase();
+  return phrases.find(p => lower.includes(p)) || null;
+}
+
+function detectPatterns(title) {
+  const patterns = [];
+  if (isAllCaps(title)) patterns.push("ALL_CAPS");
+  if (hasExcessivePunctuation(title)) patterns.push("EXCESSIVE_PUNCTUATION");
+  const clickbaitPhrase = hasClickbaitPhrases(title);
+  if (clickbaitPhrase) patterns.push("CLICKBAIT: " + clickbaitPhrase);
+  return patterns;
+}
+
 function filterCards(cards) {
   return cards.map((card) => {
     const titleLower = card.data.title.toLowerCase();
@@ -335,7 +377,10 @@ function filterCards(cards) {
       titleLower.includes(kw.toLowerCase())
     );
 
-    card.visible = !channelBlocked && !keywordBlocked;
+    card.patterns = detectPatterns(card.data.title);
+    const patternBlocked = patternFiltersEnabled && card.patterns.length > 0;
+
+    card.visible = !channelBlocked && !keywordBlocked && !patternBlocked;
     return card;
   });
 }
@@ -359,19 +404,49 @@ function rerankCards(cards) {
       const titleLower = card.data.title.toLowerCase();
       const channelLower = card.data.channelName.toLowerCase();
 
+      const keywordBoosts = [];
+      const penalties = [];
+      let channelBoost = false;
+
       BOOST_RULES.boostedKeywords.forEach((kw) => {
         if (titleLower.includes(kw.toLowerCase())) {
           score += 10;
+          keywordBoosts.push(kw);
         }
       });
 
       BOOST_RULES.boostedChannels.forEach((ch) => {
         if (channelLower.includes(ch.toLowerCase())) {
           score += 20;
+          channelBoost = true;
         }
       });
 
+      // Apply pattern penalties
+      const patterns = card.patterns || detectPatterns(card.data.title);
+      patterns.forEach((pattern) => {
+        if (pattern === "ALL_CAPS") {
+          score -= 15;
+          penalties.push("ALL_CAPS (-15)");
+        } else if (pattern === "EXCESSIVE_PUNCTUATION") {
+          score -= 10;
+          penalties.push("EXCESSIVE_PUNCTUATION (-10)");
+        } else if (pattern.startsWith("CLICKBAIT:")) {
+          score -= 10;
+          penalties.push(pattern + " (-10)");
+        }
+      });
+
+      // Score floor: never go below -50
+      if (score < -50) score = -50;
+
       card.score = score;
+      card.scoreBreakdown = {
+        keywordBoosts: keywordBoosts,
+        channelBoost: channelBoost,
+        penalties: penalties,
+        total: card.score
+      };
       return card;
     })
     .sort((a, b) => {
@@ -438,6 +513,16 @@ function reorderVideos(cards) {
     boostedCount: boostedCount
   });
 
+  // Update toolbar badge
+  try {
+    chrome.runtime.sendMessage({
+      type: 'updateBadge',
+      hiddenCount: hiddenCount
+    });
+  } catch (e) {
+    // Badge update is non-critical
+  }
+
   log("Hidden:", hiddenCount, "Boosted:", boostedCount);
 }
 
@@ -465,16 +550,25 @@ function debugLogCards(cards) {
 function runPipeline() {
   if (isProcessing) return;
   
-  chrome.storage.local.get(["enabled"], (result) => {
+  chrome.storage.local.get(["enabled", "blockedKeywords", "boostedKeywords", "blockedChannels", "boostedChannels"], (result) => {
     if (result.enabled === false) {
       log("Extension is disabled");
       document.documentElement.classList.remove("rerank-active");
       document.querySelectorAll(".rerank-hidden, .rerank-boosted").forEach((el) => {
         el.classList.remove("rerank-hidden", "rerank-boosted");
       });
+      try {
+        chrome.runtime.sendMessage({ type: 'extensionDisabled' });
+      } catch (e) {}
       processedVideoIds.clear();
       return;
     }
+
+    // Apply user settings (fall back to defaults if storage is empty)
+    BLOCK_RULES.blockedKeywords = result.blockedKeywords || DEFAULT_BLOCKED_KEYWORDS;
+    BLOCK_RULES.blockedChannels = result.blockedChannels || DEFAULT_BLOCKED_CHANNELS;
+    BOOST_RULES.boostedKeywords = result.boostedKeywords || DEFAULT_BOOSTED_KEYWORDS;
+    BOOST_RULES.boostedChannels = result.boostedChannels || DEFAULT_BOOSTED_CHANNELS;
 
     document.documentElement.classList.add("rerank-active");
     isProcessing = true;
@@ -608,6 +702,19 @@ observer.observe(document.body, {
 });
 
 runPipeline();
+
+// ============================================================
+// SETTINGS CHANGE LISTENER - Re-run pipeline when user saves new settings
+// ============================================================
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") return;
+  if (changes.blockedKeywords || changes.boostedKeywords || changes.blockedChannels || changes.boostedChannels) {
+    log("Settings changed, re-running pipeline...");
+    processedVideoIds.clear();
+    runPipeline();
+  }
+});
 
 // ============================================================
 // TESTING INTERFACE - Uses window.postMessage for communication

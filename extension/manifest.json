@@ -4,6 +4,9 @@
   "version": "0.1.0",
   "description": "Take back control of your YouTube feed. Filter junk, boost quality, rerank everything.",
   "permissions": ["storage"],
+  "background": {
+    "service_worker": "background.js"
+  },
   "content_scripts": [
     {
       "matches": ["*://www.youtube.com/*"],
